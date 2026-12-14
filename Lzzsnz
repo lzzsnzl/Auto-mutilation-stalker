@@ -1,0 +1,375 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__StalkerMutilationCleanup) == "function" then
+    pcall(env.__StalkerMutilationCleanup)
+end
+
+local CONFIG = {
+    Enabled = true,
+    TriggerRange = 9.5,
+    MaxYDiff = 5.5,
+    CheckLineOfSight = true,
+    LockDuration = 0.72,
+    Prediction = 0.14,
+    TurnLerp = 0.65,
+    RequireNotOnWall = true,
+    RequireNoBoulder = true,
+}
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+local clock = os.clock
+local abs = math.abs
+local huge = math.huge
+
+local FLAT = Vector3.new(1, 0, 1)
+local BIND_NAME = "StalkerAutoMutilation"
+local MUTILATION_ANIMS = {
+    ["101230719357587"] = true,
+    ["125863433944178"] = true,
+}
+
+local alive = true
+local restores = {}
+
+local actorsMod = nil
+local netMod = nil
+local cachedPF = nil
+local cachedSF = nil
+local filteredPF = nil
+
+local lastActor = nil
+local lockedTargetRoot = nil
+local lockUntil = 0
+local lastFireAt = 0
+local localCooldownUntil = 0
+local savedAutoRotate = nil
+local savedHumanoid = nil
+local watchedAnimator = nil
+local animConn = nil
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+pcall(function() rayParams.CollisionGroup = "Killers" end)
+
+local function getFolders()
+    if not cachedPF or not cachedPF.Parent then
+        cachedPF = Workspace:FindFirstChild("Players")
+        cachedSF = nil
+    end
+    if cachedPF and (not cachedSF or not cachedSF.Parent) then
+        cachedSF = cachedPF:FindFirstChild("Survivors")
+    end
+    if cachedPF and filteredPF ~= cachedPF then
+        filteredPF = cachedPF
+        rayParams.FilterDescendantsInstances = { cachedPF }
+    end
+    return cachedPF, cachedSF
+end
+
+local function getStalkerActor()
+    if not actorsMod then
+        local m = ReplicatedStorage:FindFirstChild("Modules")
+        m = m and m:FindFirstChild("Gameplay")
+        m = m and m:FindFirstChild("Actors")
+        if m and m:IsA("ModuleScript") then
+            local ok, mod = pcall(require, m)
+            if ok and type(mod) == "table" then actorsMod = mod end
+        end
+    end
+    local cur = actorsMod and actorsMod.CurrentActors
+    if type(cur) ~= "table" then return lastActor end
+    local char = LocalPlayer.Character
+    local a = cur[LocalPlayer] or (char and cur[char])
+    if type(a) == "table" and not a.IsDestroyed and a.ActorName == "Stalker" then
+        lastActor = a
+        return a
+    end
+    for _, v in pairs(cur) do
+        if type(v) == "table" and not v.IsDestroyed and v.ActorName == "Stalker"
+            and (v.Player == LocalPlayer or v.Rig == char) then
+            lastActor = v
+            return v
+        end
+    end
+    return lastActor
+end
+
+local function getNetwork()
+    if netMod then return netMod end
+    local n = ReplicatedStorage:FindFirstChild("Modules")
+    n = n and n:FindFirstChild("Network")
+    n = n and n:FindFirstChild("Network")
+    if n and n:IsA("ModuleScript") then
+        local ok, mod = pcall(require, n)
+        if ok and type(mod) == "table" then netMod = mod end
+    end
+    return netMod
+end
+
+local function restoreAutoRotate()
+    if savedHumanoid and savedAutoRotate ~= nil then
+        pcall(function()
+            if savedHumanoid.Parent then
+                savedHumanoid.AutoRotate = savedAutoRotate
+            end
+        end)
+    end
+    savedHumanoid = nil
+    savedAutoRotate = nil
+end
+
+local function watchAnimator(hum, actor)
+    local anim = hum and hum:FindFirstChildOfClass("Animator")
+    if not anim or anim == watchedAnimator then return end
+    if animConn then
+        pcall(function() animConn:Disconnect() end)
+        animConn = nil
+    end
+    watchedAnimator = anim
+    animConn = anim.AnimationPlayed:Connect(function(track)
+        if not alive then return end
+        local id = track and track.Animation and tostring(track.Animation.AnimationId or "")
+        local numId = id and id:match("%d+")
+        if numId and MUTILATION_ANIMS[numId] then
+            local a = actor or getStalkerActor()
+            local cdTime = (a and a.Config and a.Config.MutilationCooldown) or 15
+            local now = clock()
+            local targetEnd = now + cdTime - 0.1
+            if targetEnd > localCooldownUntil then
+                localCooldownUntil = targetEnd
+            end
+        end
+    end)
+end
+
+local function isMutilationOnCooldown(actor, now)
+    if now < localCooldownUntil then
+        return true
+    end
+
+    if actor then
+        local cds = actor.Cooldowns
+        if type(cds) == "table" then
+            local cd = cds.Mutilation
+            if cd ~= nil and cd ~= false then
+                if type(cd) == "number" then
+                    if cd > 0 then return true end
+                elseif type(cd) == "boolean" then
+                    if cd then return true end
+                elseif type(cd) == "table" then
+                    if (type(cd.Remaining) == "number" and cd.Remaining > 0)
+                        or (type(cd.Time) == "number" and cd.Time > 0)
+                        or (type(cd.EndTime) == "number" and cd.EndTime > now)
+                        or cd.Active == true
+                        or next(cd) ~= nil then
+                        return true
+                    end
+                end
+            end
+        end
+
+        local branches = actor.CooldownBranches
+        if type(branches) == "table" and branches.Mutilation ~= nil then
+            return true
+        end
+    end
+
+    local btn = actor and actor.Behavior and actor.Behavior.Abilities
+        and actor.Behavior.Abilities.Mutilation and actor.Behavior.Abilities.Mutilation.UIElement
+    if typeof(btn) ~= "Instance" then
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local mainUI = pg and pg:FindFirstChild("MainUI")
+        local container = mainUI and mainUI:FindFirstChild("AbilityContainer")
+        btn = container and container:FindFirstChild("Mutilation")
+    end
+
+    if typeof(btn) == "Instance" then
+        for _, desc in ipairs(btn:GetDescendants()) do
+            if desc:IsA("TextLabel") and desc.Visible then
+                local n = desc.Name:lower()
+                if not (n:find("key", 1, true) or n:find("bind", 1, true) or n:find("title", 1, true) or n:find("name", 1, true)) then
+                    local txt = desc.Text
+                    local num = tonumber(txt) or tonumber(txt:match("(%d+%.?%d*)"))
+                    if num and num > 0 then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+local function isMutilationReady(actor, now)
+    if not actor or actor.IsDestroyed then return false end
+    local rig = actor.Rig
+    if not rig or not rig.Parent then return false end
+    if rig:GetAttribute("Stunned") then return false end
+    if type(actor.AbilityDisablers) == "table" and next(actor.AbilityDisablers) ~= nil then
+        return false
+    end
+
+    local state = actor.State
+    if type(state) == "table" then
+        if CONFIG.RequireNotOnWall and state.Wall ~= nil then return false end
+        if CONFIG.RequireNoBoulder and type(state.Boulders) == "table" and next(state.Boulders) ~= nil then
+            return false
+        end
+    end
+
+    if isMutilationOnCooldown(actor, now) then
+        return false
+    end
+
+    return true
+end
+
+local function isTargetAlive(root)
+    if not root or not root.Parent or not root:IsA("BasePart") then return false end
+    local model = root.Parent
+    local hum = model and model:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+local function findBestSurvivor(origin)
+    local _, sf = getFolders()
+    if not sf then return nil end
+
+    local bestRoot, bestDist = nil, CONFIG.TriggerRange
+    for _, s in ipairs(sf:GetChildren()) do
+        if s:IsA("Model") then
+            local root = s:FindFirstChild("HumanoidRootPart") or s.PrimaryPart
+            local hum = s:FindFirstChildOfClass("Humanoid")
+            if root and root:IsA("BasePart") and hum and hum.Health > 0 then
+                local delta = root.Position - origin
+                if abs(delta.Y) <= CONFIG.MaxYDiff then
+                    local flatDist = (delta * FLAT).Magnitude
+                    if flatDist > 0.5 and flatDist <= bestDist then
+                        local ok = true
+                        if CONFIG.CheckLineOfSight then
+                            ok = Workspace:Raycast(origin, delta, rayParams) == nil
+                        end
+                        if ok then
+                            bestDist = flatDist
+                            bestRoot = root
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestRoot
+end
+
+local function faceCharacterTo(myRoot, myHum, targetRoot, instant)
+    if not myRoot or not targetRoot then return end
+    local vel = targetRoot.AssemblyLinearVelocity * FLAT
+    if vel.Magnitude > 120 then vel = Vector3.zero end
+
+    local targetPos = targetRoot.Position + vel * CONFIG.Prediction
+    local myPos = myRoot.Position
+    local flatDir = (targetPos - myPos) * FLAT
+    if flatDir.Magnitude < 0.05 then return end
+
+    if myHum and savedHumanoid ~= myHum then
+        restoreAutoRotate()
+        savedHumanoid = myHum
+        savedAutoRotate = myHum.AutoRotate
+        myHum.AutoRotate = false
+    end
+
+    local goalCF = CFrame.lookAlong(myPos, flatDir.Unit)
+    if instant or CONFIG.TurnLerp >= 1 then
+        myRoot.CFrame = goalCF
+    else
+        myRoot.CFrame = myRoot.CFrame:Lerp(goalCF, CONFIG.TurnLerp)
+    end
+end
+
+local function fireMutilation()
+    local net = getNetwork()
+    if net and type(net.FireServerConnection) == "function" then
+        pcall(function()
+            net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Mutilation", nil)
+        end)
+    end
+end
+
+RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Character.Value + 1, function()
+    if not alive or not CONFIG.Enabled then
+        restoreAutoRotate()
+        return
+    end
+
+    local actor = getStalkerActor()
+    local char = (actor and actor.Rig) or LocalPlayer.Character
+    local myRoot = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
+    local myHum = char and char:FindFirstChildOfClass("Humanoid")
+    if not myRoot or not myHum or myHum.Health <= 0 then
+        lockedTargetRoot = nil
+        lockUntil = 0
+        restoreAutoRotate()
+        return
+    end
+
+    watchAnimator(myHum, actor)
+    local now = clock()
+
+    if lockedTargetRoot and now < lockUntil then
+        if isTargetAlive(lockedTargetRoot) then
+            faceCharacterTo(myRoot, myHum, lockedTargetRoot, false)
+            return
+        else
+            lockedTargetRoot = nil
+            lockUntil = 0
+            restoreAutoRotate()
+        end
+    elseif savedHumanoid then
+        lockedTargetRoot = nil
+        restoreAutoRotate()
+    end
+
+    if (now - lastFireAt) < 0.8 then return end
+    if not isMutilationReady(actor, now) then return end
+
+    local target = findBestSurvivor(myRoot.Position)
+    if target then
+        lockedTargetRoot = target
+        lockUntil = now + CONFIG.LockDuration
+        lastFireAt = now
+        faceCharacterTo(myRoot, myHum, target, true)
+        fireMutilation()
+    end
+end)
+
+restores[#restores + 1] = function()
+    pcall(function() RunService:UnbindFromRenderStep(BIND_NAME) end)
+    if animConn then
+        pcall(function() animConn:Disconnect() end)
+        animConn = nil
+    end
+    watchedAnimator = nil
+    restoreAutoRotate()
+end
+
+env.__StalkerMutilationCleanup = function()
+    alive = false
+    lastActor = nil
+    lockedTargetRoot = nil
+    lockUntil = 0
+    lastFireAt = 0
+    localCooldownUntil = 0
+    cachedPF = nil
+    cachedSF = nil
+    filteredPF = nil
+    for _, fn in ipairs(restores) do pcall(fn) end
+    table.clear(restores)
+end
